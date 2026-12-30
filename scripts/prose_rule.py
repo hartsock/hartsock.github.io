@@ -415,6 +415,263 @@ def script_prose(src, rules):
             yield text
 
 
+def attribute_escapes(source):
+    """Recognize only the closed Liquid grammar allowed in HTML tags."""
+    expressions = {}
+    prefix = 'scrybe-liquid-value-'
+    while prefix in source:
+        prefix += 'x'
+    marker_pattern = re.compile(re.escape(prefix) + r'\d+-end')
+    # Raw emits literal characters, including Liquid-looking text. Match whole
+    # raw/comment blocks before executable tokens so their contents stay inert.
+    token = re.compile(r'{%(-?)\s*(raw|comment)\s*(-?)%}(.*?){%(-?)\s*end\2\s*(-?)%}|{{.*?}}|{%.*?%}', re.S)
+    chunks, previous, trim = [], 0, False
+    for match in token.finditer(source):
+        text = source[previous:match.start()]
+        if trim:
+            text = text.lstrip()
+        literal = match.group()
+        if literal.startswith(('{{-', '{%-')):
+            text = text.rstrip()
+            if not text:
+                while chunks and not chunks[-1]:
+                    chunks.pop()
+                if chunks:
+                    chunks[-1] = chunks[-1].rstrip()
+        chunks.append(text)
+        if match[2]:
+            body = match[4] if match[2] == 'raw' else ''
+            if match[3]:
+                body = body.lstrip()
+            if match[5]:
+                body = body.rstrip()
+            marker = f'{prefix}{len(expressions)}-end'
+            expressions[marker] = (source.count('\n', 0, match.start()) + 1,
+                                   '{% ' + match[2] + ' %}')
+            chunks.append(marker)
+            if match[2] == 'raw':
+                chunks.append(body)
+                marker = f'{prefix}{len(expressions)}-end'
+                expressions[marker] = (source.count('\n', 0, match.end()) + 1, '{% endraw %}')
+                chunks.append(marker)
+            trim = bool(match[6])
+        else:
+            marker = f'{prefix}{len(expressions)}-end'
+            expressions[marker] = (source.count('\n', 0, match.start()) + 1, literal)
+            chunks.append(marker)
+            trim = literal.endswith(('-}}', '-%}'))
+        previous = match.end()
+    chunks.append(source[previous:].lstrip() if trim else source[previous:])
+    masked = ''.join(chunks)
+    blocks = {'if', 'unless', 'case', 'for', 'tablerow', 'capture'}
+    quoted_states = {'double_quoted', 'single_quoted'}
+    whitespace = '\t\n\f\r '
+    findings = []
+
+    def command(marker):
+        literal = expressions[marker.group()][1]
+        words = literal[2:-2].strip('- ').split()
+        return words[0] if literal.startswith('{%') and words else ''
+
+    def finding(marker, kind):
+        line, literal = expressions[marker.group()]
+        findings.append(f'line {line} {kind}: {literal}')
+
+    def branches(opening, limit):
+        """Return each alternative separately, never concatenate their text."""
+        stack, parts, start = [command(opening)], [], opening.end()
+        for marker in marker_pattern.finditer(masked, start, limit):
+            name = command(marker)
+            if name in blocks:
+                stack.append(name)
+            elif name.startswith('end'):
+                if name != 'end' + stack[-1]:
+                    return None
+                stack.pop()
+                if not stack:
+                    parts.append((start, marker.start()))
+                    return parts, marker.end()
+            elif name in {'else', 'elsif', 'when'} and len(stack) == 1:
+                parts.append((start, marker.start()))
+                start = marker.end()
+        return None
+
+    def step(state, char):
+        """One HTML tag-interior character, including reconsume transitions."""
+        while True:
+            if state in quoted_states:
+                delimiter = '"' if state == 'double_quoted' else "'"
+                return 'after_quoted' if char == delimiter else state
+            if char == '>':
+                return 'closed'
+            if state == 'tag_name':
+                return 'before_name' if char in whitespace else 'self_closing' if char == '/' else state
+            if state == 'before_name':
+                return state if char in whitespace else 'self_closing' if char == '/' else 'name'
+            if state in {'name', 'after_name'}:
+                if char in whitespace:
+                    return 'after_name'
+                if char == '/':
+                    return 'self_closing'
+                if char == '=':
+                    return 'before_value'
+                return 'name'
+            if state == 'before_value':
+                if char in whitespace:
+                    return state
+                return 'double_quoted' if char == '"' else 'single_quoted' if char == "'" else 'unquoted'
+            if state == 'unquoted':
+                return 'before_name' if char in whitespace else state
+            if state == 'after_quoted':
+                if char in whitespace:
+                    return 'before_name'
+                if char == '/':
+                    return 'self_closing'
+            # After quoted values or a stray slash, reconsume before a name.
+            state = 'before_name'
+
+    def escaped(marker):
+        literal = expressions[marker.group()][1]
+        if not literal.startswith('{{'):
+            return False
+        syntax = re.sub(r"'[^']*'|\"[^\"]*\"", '', literal[2:-2].strip('- '))
+        filters = re.findall(r'\|\s*(\w+)', syntax)
+        return bool(filters) and filters[-1] in {'escape', 'xml_escape'}
+
+    def value_grammar(text):
+        """Closed grammar: escaped outputs and balanced text-only controls."""
+        stack, previous = [], 0
+        for marker in marker_pattern.finditer(text):
+            if any(char in text[previous:marker.start()] for char in ('\"<>' if stack else '\"')):
+                return False
+            name = command(marker)
+            if not name:
+                if not escaped(marker):
+                    return False
+            elif name == 'comment' and not stack:
+                pass
+            elif name in {'if', 'unless', 'case', 'for'}:
+                stack.append(name)
+            elif name.startswith('end') and stack and name == 'end' + stack[-1]:
+                stack.pop()
+            elif name == 'else' and stack:
+                pass
+            elif name == 'elsif' and stack and stack[-1] == 'if':
+                pass
+            elif name == 'when' and stack and stack[-1] == 'case':
+                pass
+            else:
+                return False
+            previous = marker.end()
+        return not stack and '"' not in text[previous:]
+
+    def attribute_grammar(begin, end, preceding_space):
+        text = masked[begin:end]
+        # Comments emit nothing; preserve comments nested in a control so the
+        # value grammar can reject them under its stricter branch rule.
+        depth = 0
+        def comment(match):
+            nonlocal depth
+            name = command(match)
+            if name in blocks:
+                depth += 1
+            elif name.startswith('end') and depth:
+                depth -= 1
+            return '' if name == 'comment' and not depth else match.group()
+        text = marker_pattern.sub(comment, text)
+        if not text.strip(whitespace):
+            return True
+        if not preceding_space and text[0] not in whitespace:
+            return False
+        match = re.fullmatch(r'[\t\n\f\r ]*([A-Za-z_:][A-Za-z0-9_.:-]*)(?:="([^\"]*)")?[\t\n\f\r ]*', text)
+        if not match or marker_pattern.search(match[1]):
+            return False
+        return match[2] is None or value_grammar(match[2])
+
+    def interior(cursor, limit, state, tag_name=''):
+        while cursor < limit:
+            marker = marker_pattern.match(masked, cursor)
+            if marker:
+                name = command(marker)
+                if name == 'comment':
+                    cursor = marker.end()
+                    continue
+                if name in blocks:
+                    block = branches(marker, limit)
+                    if block is None:
+                        finding(marker, 'control outside closed grammar')
+                        return limit, state, tag_name
+                    parts, following = block
+                    continuation = following
+                    while (tail := marker_pattern.match(masked, continuation)) and command(tail) == 'comment':
+                        continuation = tail.end()
+                    if state == 'double_quoted':
+                        valid = value_grammar(masked[marker.start():following])
+                    else:
+                        # Do not model branch-end HTML states. Accept only one
+                        # complete attribute per alternative, then require an
+                        # unconditional real separator before more tag text.
+                        valid = (name in {'if', 'unless', 'case'} and
+                                 state in {'before_name', 'after_quoted', 'tag_name'} and
+                                 continuation < limit and masked[continuation] in whitespace + '>' and
+                                 all(attribute_grammar(begin, end,
+                                     state == 'before_name')
+                                     for begin, end in parts))
+                    if not valid:
+                        finding(marker, 'control outside closed grammar')
+                    # The no-branch path leaves this state unchanged. Valid
+                    # attribute branches have an unconditional separator next;
+                    # no inferred branch quote or slash changes containment.
+                    cursor = following
+                    continue
+                if state != 'double_quoted' or not escaped(marker):
+                    finding(marker, 'tag output outside closed grammar')
+                char, following = 'x', marker.end()
+            else:
+                char, following = masked[cursor], cursor + 1
+            if state == 'tag_name' and char not in whitespace + '/>':
+                tag_name += char.lower()
+            state = step(state, char)
+            cursor = following
+            if state == 'closed':
+                break
+        return cursor, state, tag_name
+
+    cursor = 0
+    while cursor < len(masked):
+        start = masked.find('<', cursor)
+        if start < 0:
+            break
+        if masked.startswith('<!--', start):
+            end = re.search(r'\A(?:>|->)|--!?>', masked[start + 4:])
+            cursor = len(masked) if end is None else start + 4 + end.end()
+            continue
+        doctype = re.match(r'<!DOCTYPE html>', masked[start:], re.I)
+        if doctype:
+            cursor = start + doctype.end()
+            continue
+        if (masked.startswith(('<?', '<!'), start) or
+                (masked.startswith('</', start) and
+                 not re.match(r'[A-Za-z]', masked[start + 2:start + 3]))):
+            findings.append('unsupported HTML opening: ' + masked[start:start + 3])
+            # HTML5 bogus comments end at the first >, regardless of quotes.
+            # Reject the opening and resume there; never lend it quote state.
+            end = masked.find('>', start + 2)
+            cursor = len(masked) if end < 0 else end + 1
+            continue
+        if not re.match(r'[A-Za-z/!?]', masked[start + 1:start + 2]):
+            cursor = start + 1
+            continue
+        cursor = start + 1
+        closing_tag = masked[cursor:cursor + 1] == '/'
+        if closing_tag:
+            cursor += 1
+        cursor, _, tag_name = interior(cursor, len(masked), 'tag_name')
+        if not closing_tag and tag_name in {'script', 'style', 'textarea', 'title'}:
+            closing = re.search(r'</' + tag_name + r'(?=[\t\n\f\r />])', masked[cursor:], re.I)
+            cursor = len(masked) if closing is None else cursor + closing.start()
+    return findings
+
 def scan_source(root, rules):
     findings = []
     def add(path, rule, text):
@@ -452,6 +709,12 @@ def scan_source(root, rules):
                 if is_prose(text, rules) or (rel not in key_exceptions and
                         any(k in rules['roles']['prose_keys'] for k in key.split('.'))):
                     add(rel, 'data-prose', f'{key}: {text}')
+    # Run across every include/layout, independent of prose debt exceptions.
+    for directory in ('_layouts', '_includes'):
+        for path in sorted((root / directory).rglob('*')):
+            if path.is_file():
+                for finding in attribute_escapes(path.read_text()):
+                    add(path.relative_to(root).as_posix(), 'attribute-escape', finding)
     for path, rel in paths(root, rules, ['**/*.md']):
         if rel not in rules['scan']['markdown_exclude']:
             registry = root / '_data/widgets.yml'
