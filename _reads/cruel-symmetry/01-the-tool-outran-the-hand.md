@@ -55,10 +55,10 @@ Someone put it memorably: we have Stone Age emotions, medieval institutions, and
 godlike technology. The feelings haven't caught up. They can't. They start over
 in every newborn.
 
-That unfortunate similarity is what I've come to call **the Cruel Symmetry**. 
-We'll spend the rest of these reads understanding exactly why it's so stubborn 
-— and what, if anything, an ordinary person or an honest engineer can actually 
+That unfortunate similarity is what I've come to call **the Cruel Symmetry**.
+We'll spend the rest of these reads understanding exactly why it's so stubborn
+— and what, if anything, an ordinary person or an honest engineer can actually
 do about it.
 
 People noticed this problem a very, very long time
-ago. Long before computers. Long before machines. 
+ago. Long before computers. Long before machines.
